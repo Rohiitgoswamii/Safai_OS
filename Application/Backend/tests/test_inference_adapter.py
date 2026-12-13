@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 from io import BytesIO
 from pathlib import Path
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 
 from Application.Backend.app.config import Settings
 from Application.Backend.app.inference_adapter import E002InferenceAdapter
+from Application.Backend.app.models import DetectionResponse
 from src.detection.boxes import BoundingBox, Prediction
 
 
@@ -165,3 +167,50 @@ async def test_analysis_rejects_missing_checkpoint(
         await adapter.analyze_bytes(image_payload)
 
     factory.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_analysis_serializes_two_requests_at_concurrency_one(
+    checkpoint_settings: Settings,
+    image_payload: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    first_predicting = asyncio.Event()
+    second_started = asyncio.Event()
+    release = Event()
+    dispatch = Mock(side_effect=asyncio.to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", dispatch)
+
+    class BlockingDetector(FakeDetector):
+        def predict(self, image: np.ndarray) -> list[Prediction]:
+            loop.call_soon_threadsafe(first_predicting.set)
+            if not release.wait(timeout=5):
+                raise AssertionError("test detector was not released")
+            return super().predict(image)
+
+    settings = checkpoint_settings.model_copy(
+        update={"inference_max_concurrency": 1, "inference_timeout_seconds": 5}
+    )
+    adapter = E002InferenceAdapter(settings, detector_factory=BlockingDetector)
+
+    async def analyze_second() -> DetectionResponse:
+        second_started.set()
+        return await adapter.analyze_bytes(image_payload)
+
+    tasks = [asyncio.create_task(adapter.analyze_bytes(image_payload))]
+    try:
+        await asyncio.wait_for(first_predicting.wait(), timeout=2)
+        tasks.append(asyncio.create_task(analyze_second()))
+        await asyncio.wait_for(second_started.wait(), timeout=2)
+        # The second task hits its first await before this one resumes.
+        # It must wait for a permit rather than submit work to the thread pool.
+        assert dispatch.call_count == 1
+    finally:
+        release.set()
+        await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True), timeout=5
+        )
+
+    assert dispatch.call_count == 2
+    assert [task.result().num_detections for task in tasks] == [1, 1]
